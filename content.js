@@ -5,6 +5,9 @@
 //     (плавающая, если FACEIT переставил вёрстку) и бейдж «ELOUP · роль»
 //     у игроков, зарегистрированных на платформе (тесно рядом с ником —
 //     бейдж сворачивается до одного знака, ник важнее);
+//   • комната до матча — панель предикта лобби (#269): шанс победы, вето и
+//     опасные соперники по цифрам FACEIT, подписчику PLUS — ИИ-план тренера
+//     (считает сайт, расширение только показывает);
 //   • история матчей — кнопка быстрого разбора в каждой строке;
 //   • подписанные ссылки на демки: кэш, дедупликация и анти-флуд — FACEIT
 //     стал присаживать запросы на капчу (403 на download-url, 23.11).
@@ -396,14 +399,14 @@ function scanAnchor() {
 
 // Вёрстку FACEIT перевернули — через 4 секунды поднимаем плавающую кнопку
 function scheduleFloating() {
-    if (anchorTimer || anchorMount || floatingMount) {
+    if (anchorTimer || anchorMount || floatingMount || roomUpcoming) {
         return;
     }
 
     anchorTimer = setTimeout(() => {
         anchorTimer = null;
 
-        if (!anchorMount && currentMatch && !floatingMount) {
+        if (!anchorMount && currentMatch && !floatingMount && !roomUpcoming) {
             floatingMount = mountPoint('floating');
             document.documentElement.append(floatingMount.host);
             applyState();
@@ -435,6 +438,7 @@ function loseContext() {
     contextAlive = false;
 
     clearInterval(ticker);
+    clearTimeout(predictTimer);
     pageObserver.disconnect();
     window.removeEventListener('popstate', tick);
     window.removeEventListener('resize', refitBadges);
@@ -1182,6 +1186,417 @@ chrome.runtime.onMessage.addListener((message) => {
     }
 });
 
+// ---- Предикт лобби ----------------------------------------------------------
+
+// В комнате до матча демки ещё нет — вместо кнопки разбора показываем панель
+// предикта: шанс победы, вето и опасные соперники по цифрам FACEIT, а
+// подписчику PLUS — ИИ-план тренера. Считает сайт (eloup.gg/predict), расширение
+// только показывает: один запрос при входе в комнату, дальше опрос, пока идёт
+// вето. Ссылки ведут на сайт без токена — там игрок входит сам.
+
+const PREDICT_DONE = ['FINISHED', 'CANCELLED', 'ABORTED'];
+
+let eloupServer = 'https://eloup.gg'; // адрес сайта из настроек попапа
+let predictHost = null; // <eloup-predict>: панель в правом нижнем углу
+let predictParts = null;
+let predictData = null;
+let predictMatch = null;
+let predictTimer = null;
+let predictOpen = false; // панель раскрыта
+let roomUpcoming = false; // комната до матча: плавающая кнопка разбора не нужна
+let predictNeedsSetup = false; // токена ELOUP нет: панель зовёт настроить расширение
+
+chrome.storage?.local.get('server', ({ server } = {}) => {
+    eloupServer = (server || eloupServer).replace(/\/+$/, '');
+});
+
+const predictPct = (side) => (side?.winrate == null ? '—' : `${Math.round(side.winrate)} %`);
+// Форма соперника одной строкой: подробная (последние 20 матчей, из ИИ-плана) или короткая (последние 5, из общей статистики FACEIT)
+const predictFormNote = (player) => {
+    const form = player?.form?.played ? `${player.form.wins} из ${player.form.played} последних` : player?.recent ? `${player.recent.wins} из ${player.recent.played} последних` : '';
+
+    return form ? ` · ${form}` : '';
+};
+
+const predictActive = (data) => !!data && (data.stage === 'veto' || data.stage === 'map');
+
+// Матч ещё не сыгран — по статусу матча из того же ответа FACEIT, что кормит
+// бейджи. Не получилось узнать — считаем сыгранным: кнопка разбора как раньше
+async function roomIsUpcoming(matchId) {
+    try {
+        const payload = await matchPayload(matchId);
+        const status = String(payload?.status || '').toUpperCase();
+
+        return !PREDICT_DONE.includes(status) && !(payload?.finishedAt || payload?.finished_at);
+    } catch {
+        return false;
+    }
+}
+
+function node(tag, className, text) {
+    const el = document.createElement(tag);
+
+    if (className) {
+        el.className = className;
+    }
+
+    if (text != null) {
+        el.textContent = text;
+    }
+
+    return el;
+}
+
+function predictLink(href, text, ghost = false) {
+    const a = node('a', ghost ? 'link ghost' : 'link', text);
+
+    a.href = href;
+    a.target = '_blank';
+    a.rel = 'noopener';
+
+    return a;
+}
+
+// Главное решение одной строкой — как полоса на странице предикта
+function predictStrip(data) {
+    if (data.stage === 'veto') {
+        const open = data.maps.filter((map) => map.state === 'open');
+        const pick = open.find((map) => map.verdict === 'pick');
+        const ban = [...open].reverse().find((map) => map.verdict === 'ban');
+        const decision = [pick && `пик ${pick.map}`, ban && `бан ${ban.map}`].filter(Boolean).join(', ');
+
+        return `${data.i_am_captain ? 'Вето за тобой' : 'Вето у капитана'}: ${decision || 'решающих карт пока нет'}`;
+    }
+
+    if (data.stage === 'map') {
+        return `Играем ${data.map}`;
+    }
+
+    if (data.stage === 'live') {
+        return `Матч запущен · ${data.map}`;
+    }
+
+    return 'Матч закончился';
+}
+
+function predictPanel() {
+    if (predictHost?.isConnected) {
+        return predictParts;
+    }
+
+    predictHost?.remove();
+
+    predictHost = document.createElement('eloup-predict');
+
+    const root = predictHost.attachShadow({ mode: 'open' });
+
+    root.innerHTML = `
+        <style>
+            :host {
+                all: initial;
+                position: fixed;
+                right: 24px;
+                bottom: 24px;
+                z-index: 2147483646;
+                width: 320px;
+                max-width: calc(100vw - 32px);
+                font: 400 13px/1.45 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+                color: #e8eaed;
+            }
+            * { box-sizing: border-box; }
+            .card { background: #16181d; border: 1px solid rgba(255,255,255,.12); border-radius: 12px; box-shadow: 0 10px 32px rgba(0,0,0,.55); overflow: hidden; }
+            .head { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 8px; width: 100%; padding: 11px 12px; cursor: pointer; color: #fff; font-family: inherit; font-size: 13px; font-weight: 800; line-height: 1; }
+            .head:hover { background: rgba(255,255,255,.05); }
+            .head svg { width: 16px; height: 16px; color: #ccff00; flex: none; }
+            .chance { margin-left: auto; color: #ccff00; font-weight: 800; font-variant-numeric: tabular-nums; }
+            .chev { color: rgba(255,255,255,.45); font-size: 11px; transition: transform .15s ease; }
+            .card.open .chev { transform: rotate(180deg); }
+            .body { padding: 10px 12px 12px; border-top: 1px solid rgba(255,255,255,.08); max-height: min(62vh, 520px); overflow-y: auto; }
+            .strip { margin-bottom: 6px; font-weight: 700; color: #fff; }
+            .sec { margin: 10px 0 4px; font-size: 11px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; color: rgba(255,255,255,.5); }
+            .map { display: flex; align-items: center; gap: 6px; padding: 3px 0; }
+            .map.picked b { color: #ccff00; }
+            .chip { padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 800; text-transform: uppercase; }
+            .chip.good { background: rgba(204,255,0,.14); color: #ccff00; }
+            .chip.bad { background: rgba(248,113,113,.14); color: #f87171; }
+            .nums { margin-left: auto; font-size: 11px; color: rgba(255,255,255,.55); font-variant-numeric: tabular-nums; white-space: nowrap; }
+            .threat { padding: 3px 0; }
+            .threat b { color: #fff; }
+            .ai { margin-top: 10px; padding: 8px 10px; border-radius: 8px; background: rgba(204,255,0,.06); border: 1px solid rgba(204,255,0,.16); }
+            .ai-title { margin-bottom: 4px; font-size: 11px; font-weight: 800; letter-spacing: .06em; text-transform: uppercase; color: #ccff00; }
+            .line { margin: 2px 0; }
+            .muted { color: rgba(255,255,255,.5); }
+            .small { font-size: 11px; }
+            .link { display: inline-flex; margin: 8px 6px 0 0; padding: 6px 10px; border-radius: 6px; background: #ccff00; color: #0a0c10; font-size: 12px; font-weight: 800; text-decoration: none; cursor: pointer; }
+            .link:hover { filter: brightness(1.08); }
+            .link.ghost { background: rgba(255,255,255,.08); color: #fff; }
+            @keyframes eloup-pulse { 50% { opacity: .4; } }
+            .wait { animation: eloup-pulse 1.4s ease-in-out infinite; }
+        </style>
+        <div class="card">
+            <button type="button" class="head">${MARK_SVG}<b>Предикт лобби</b><span class="chance"></span><span class="chev">▾</span></button>
+            <div class="body" hidden></div>
+        </div>
+    `;
+
+    document.documentElement.append(predictHost);
+
+    const head = root.querySelector('.head');
+
+    head.addEventListener('click', () => {
+        predictOpen = !predictOpen;
+        renderPredict();
+
+        // Раскрыли — свежие цифры сразу, не ждём таймер
+        if (predictOpen) {
+            pollPredict();
+        }
+    });
+
+    predictParts = { card: root.querySelector('.card'), chance: root.querySelector('.chance'), body: root.querySelector('.body') };
+
+    return predictParts;
+}
+
+function renderPredict() {
+    const parts = predictPanel();
+    const data = predictData;
+
+    parts.card.classList.toggle('open', predictOpen);
+    parts.body.hidden = !predictOpen;
+    parts.chance.textContent = data?.chance != null ? `шанс ${Math.round(data.chance * 100)} %` : (data || predictNeedsSetup ? '' : '…');
+    parts.body.replaceChildren(...(predictOpen ? predictBody(data) : []));
+}
+
+function predictBody(data) {
+    if (predictNeedsSetup) {
+        return [node('p', 'muted', 'Нет токена ELOUP — создайте его в настройках профиля, вкладка «Катки». Шанс, вето и опасные соперники появятся здесь же.'), predictLink(SETTINGS_URL, 'Настроить ELOUP')];
+    }
+
+    if (!data) {
+        return [node('p', 'muted wait', 'Собираем соперников по FACEIT — пара секунд…')];
+    }
+
+    const site = `${eloupServer}/predict/${predictMatch}`;
+
+    // Матч пошёл или закончился — план больше не меняется: сайт и разбор демки
+    if (!predictActive(data)) {
+        const links = node('p');
+
+        links.append(predictLink(site, 'Открыть на ELOUP', true), predictLink(`${eloupServer}/demo`, 'Разбор демки'));
+
+        return [node('p', 'strip', predictStrip(data)), links];
+    }
+
+    const out = [node('p', 'strip', predictStrip(data)), predictMaps(data)];
+
+    if (data.threats?.length) {
+        const list = node('div');
+
+        list.append(node('p', 'sec', 'Кого опасаться'));
+
+        for (const threat of data.threats.slice(0, 2)) {
+            const row = node('p', 'threat');
+
+                row.append(node('b', '', threat.nickname), document.createTextNode(` — ${threat.line}${predictFormNote(threat)}`));
+            list.append(row);
+        }
+
+        out.push(list);
+    }
+
+    out.push(...predictAi(data, site));
+
+    return out;
+}
+
+function predictMaps(data) {
+    const wrap = node('div');
+
+    wrap.append(node('p', 'sec', 'Вето'));
+
+    for (const map of data.maps.filter((m) => m.state !== 'banned').slice(0, 6)) {
+        const label = map.state === 'picked' ? 'Играем' : map.verdict === 'ban' ? 'Бан' : map.verdict === 'pick' ? (data.i_am_captain ? 'Пикай' : 'Пик') : '';
+        const row = node('div', `map ${map.state}`);
+
+        row.append(node('b', '', map.map));
+
+        if (label) {
+            row.append(node('span', `chip ${map.verdict === 'ban' ? 'bad' : 'good'}`, label));
+        }
+
+        row.append(node('span', 'nums', `вы ${predictPct(map.ours)} · они ${predictPct(map.theirs)}`));
+        wrap.append(row);
+    }
+
+    const banned = data.maps.filter((m) => m.state === 'banned').map((m) => m.map);
+
+    if (banned.length) {
+        wrap.append(node('p', 'muted small', `Забанены: ${banned.join(', ')}`));
+    }
+
+    return wrap;
+}
+
+// ИИ-план: подписчику — что успел дать тренер, остальным — что он даст и где взять
+function predictAi(data, site) {
+    const ai = data.ai || {};
+    const box = node('div', 'ai');
+    const part = data.stage === 'veto' ? ai.veto : ai.plan;
+
+    if (!ai.available) {
+        if (ai.reason === 'plus') {
+            box.append(node('p', 'ai-title', 'ИИ-план тренера — в PLUS'), node('p', 'small', data.teaser || ''), predictLink(`${eloupServer}/plus`, 'Подключить PLUS'));
+        } else if (ai.reason === 'consent') {
+            box.append(node('p', 'ai-title', 'ИИ-план тренера'), node('p', 'small', 'Нужно один раз подтвердить согласие на передачу данных модели — на ELOUP.'), predictLink(site, 'Получить ИИ-план'));
+        } else {
+            return [];
+        }
+
+        return [box];
+    }
+
+    box.append(node('p', 'ai-title', 'ИИ-тренер'));
+
+    if (part.status === 'pending') {
+        box.append(node('p', 'muted wait', data.stage === 'veto' ? 'Смотрит вето — секунды…' : `Собирает план на ${data.map}…`));
+    } else if (part.status === 'failed') {
+        box.append(node('p', 'small', 'ИИ-план не получился — повторить можно на ELOUP.'), predictLink(site, 'Открыть на ELOUP'));
+    } else if (part.data?.text) {
+        box.append(node('p', 'small', part.data.text));
+    } else if (part.status === 'ready' && part.data) {
+        if (part.data.summary) {
+            box.append(node('p', 'small', part.data.summary));
+        }
+
+        const rows = data.stage === 'veto'
+            ? (part.data.veto || []).slice(0, 4).map((row) => `${row.action === 'ban' ? 'Бан' : row.action === 'pick' ? 'Пик' : '—'} ${row.map}: ${row.why}`)
+            : [
+                ...(part.data.plan?.attack || []).slice(0, 2).map((line) => `T: ${line}`),
+                ...(part.data.plan?.defense || []).slice(0, 2).map((line) => `CT: ${line}`),
+            ];
+
+        for (const row of rows) {
+            box.append(node('p', 'line small', row));
+        }
+
+        box.append(predictLink(site, 'Весь план на ELOUP', true));
+    } else if (part.status === 'none' && ai.limit_left === 0) {
+        box.append(node('p', 'small', 'ИИ-планы на сегодня закончились — новый завтра.'));
+    }
+
+    return [box];
+}
+
+function applyPredict(state) {
+    predictData = state;
+    renderPredict();
+    schedulePredict();
+}
+
+// Один запрос при входе в комнату: сайт сам соберёт статистику и заложит ИИ-план
+function startPredict(matchId) {
+    if (predictMatch !== matchId) {
+        teardownPredict();
+        predictMatch = matchId;
+    }
+
+    predictData = null;
+    renderPredict();
+
+    send({ type: 'eloup-predict-open', matchId }, (state, error) => {
+        // Токена нет — панель остаётся и зовёт настроить расширение
+        if (!error && state && state.auth === false) {
+            predictNeedsSetup = true;
+            renderPredict();
+
+            return;
+        }
+
+        if (error || !state || !state.auth || state.missing || state.error) {
+            // FACEIT уже закрыл матч — возвращаем кнопку разбора демки
+            if (state?.error && /закончился/i.test(state.error)) {
+                roomUpcoming = false;
+                scheduleFloating();
+            }
+
+            // Чужая комната, нет токена или предикт выключен — панель не показываем
+            teardownPredict();
+
+            return;
+        }
+
+        applyPredict(state.state);
+    });
+}
+
+function pollPredict() {
+    clearTimeout(predictTimer);
+    predictTimer = null;
+
+    const matchId = predictMatch;
+
+    if (!matchId || contextLost()) {
+        return;
+    }
+
+    send({ type: 'eloup-predict-state', matchId }, (state, error) => {
+        if (error || !state) {
+            schedulePredict();
+
+            return;
+        }
+
+        if (!state.auth) {
+            teardownPredict();
+
+            return;
+        }
+
+        // Записи о комнате нет — заводим заново тем же запросом, что при входе
+        if (state.missing) {
+            predictMatch = null;
+            startPredict(matchId);
+
+            return;
+        }
+
+        if (state.error) {
+            schedulePredict();
+
+            return;
+        }
+
+        applyPredict(state.state);
+    });
+}
+
+// Раскрытая панель обновляется чаще; свёрнутая — только пока вкладка видима
+function schedulePredict() {
+    clearTimeout(predictTimer);
+    predictTimer = null;
+
+    const data = predictData;
+
+    if (!predictActive(data) || (!predictOpen && document.visibilityState !== 'visible')) {
+        return;
+    }
+
+    predictTimer = setTimeout(pollPredict, data.stage === 'veto' ? (predictOpen ? 4000 : 10000) : (predictOpen ? 8000 : 20000));
+}
+
+function teardownPredict() {
+    clearTimeout(predictTimer);
+    predictTimer = null;
+    predictHost?.remove();
+    predictHost = null;
+    predictParts = null;
+    predictData = null;
+    predictMatch = null;
+    predictOpen = false;
+    predictNeedsSetup = false;
+}
+
 // ---- Жизненный цикл страницы ----------------------------------------------
 
 function teardownRoom() {
@@ -1196,6 +1611,9 @@ function teardownRoom() {
     checkedMatch = null;
     roomPlayers = new Map();
     playersLoadedFor = null;
+    roomUpcoming = false;
+
+    teardownPredict();
 
     reset();
 }
@@ -1205,6 +1623,19 @@ function enterRoom(matchId) {
     reset();
     scheduleFloating();
     check(matchId);
+
+    // Комната до матча — вместо кнопки разбора панель предикта
+    roomIsUpcoming(matchId).then((upcoming) => {
+        if (!upcoming || currentMatch !== matchId) {
+            return;
+        }
+
+        roomUpcoming = true;
+        clearTimeout(anchorTimer);
+        anchorTimer = null;
+        removeFloating();
+        startPredict(matchId);
+    });
     loadRoomPlayers(matchId);
 }
 
@@ -1264,6 +1695,13 @@ const ticker = setInterval(tick, 1000);
 
 window.addEventListener('popstate', tick);
 window.addEventListener('resize', refitBadges);
+
+// Вернулись на вкладку с комнатой до матча — панель предикта спрашивает свежие цифры
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && predictMatch && !predictTimer) {
+        pollPredict();
+    }
+});
 tick();
 
 

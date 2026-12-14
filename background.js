@@ -88,6 +88,28 @@ async function lookupPlayers(players) {
     return { auth: true, players: json.players || [] };
 }
 
+// Предикт лобби (#269): завести комнату и читать её состояние — то же, что
+// страница eloup.gg/predict (шанс, вето, угрозы, ИИ-план подписчика). Ошибку
+// сервер даёт текстом в error (422): чужая комната, матч закончился, FACEIT
+// перегружен; 404 — записи о комнате нет, её заводят заново
+async function predictCall(path, options = {}) {
+    const { json, response } = await api(path, options);
+
+    if (response.status === 401) {
+        return { auth: false };
+    }
+
+    if (response.status === 404) {
+        return { auth: true, missing: true };
+    }
+
+    if (!response.ok) {
+        return { auth: true, error: json.error || `ELOUP ответил ${response.status}` };
+    }
+
+    return { auth: true, state: json };
+}
+
 // ---- Свежая подпись ссылки -------------------------------------------------
 
 // Ссылки FACEIT на демки подписанные и живут ~5 минут (X-Amz-Expires=299),
@@ -295,6 +317,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (message?.type === 'eloup-lookup') {
         lookupPlayers(message.players).then(sendResponse);
+
+        return true;
+    }
+
+    if (message?.type === 'eloup-predict-open') {
+        predictCall('/api/extension/predict', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ match_id: message.matchId }),
+        }).then(sendResponse);
+
+        return true;
+    }
+
+    if (message?.type === 'eloup-predict-state') {
+        predictCall(`/api/extension/predict/${encodeURIComponent(message.matchId)}`).then(sendResponse);
 
         return true;
     }
